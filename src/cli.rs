@@ -240,7 +240,7 @@ pub struct Limits {
     pub limits_buffered_body_size_total: usize,
 
     /// Maximum time a buffered response body is kept in memory while it is sent to the client.
-    /// If the client has not received it by then the response is aborted.
+    /// If the client has not received it by then the body is freed and the rest of it is not sent.
     #[clap(env, long, default_value = "120s", value_parser = parse_duration)]
     pub limits_response_body_send_timeout: Duration,
 }

@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{Arc, Mutex, PoisonError},
     task::{self, Poll},
     time::Duration,
@@ -10,22 +10,21 @@ use std::{
 
 use anyhow::{Context, Error, anyhow};
 use axum::{
-    Router,
-    body::{Body, HttpBody as _},
+    BoxError, Router,
+    body::{Body, HttpBody},
     extract::{Request, State},
     handler::Handler,
     middleware::from_fn_with_state,
     response::{IntoResponse, Response},
 };
 use axum_extra::middleware::option_layer;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use derive_new::new;
 use http::{HeaderValue, StatusCode, request::Parts};
 use http_body::{Frame, SizeHint};
 use http_body_util::{BodyExt, Full, Limited};
 use ic_bn_lib::{
     http::{
-        body::buffer_body,
         extract_authority, extract_host,
         headers::X_FORWARDED_HOST,
         middleware::{request_meta, waf::WafLayer},
@@ -118,30 +117,62 @@ fn reserve_body_buffer(state: &HandlerState, size: u64) -> Option<OwnedSemaphore
         .ok()
 }
 
+/// Buffered body data that holds its share of the buffering budget until it is freed
+struct BudgetedBuffer {
+    data: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BudgetedBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Reads the body into a single buffer of the size reserved by `permit`, failing if it's bigger.
+/// The data is copied out of each frame as it arrives, so the memory used does not depend on
+/// how the body is split into frames. The returned `Bytes` and all its clones keep `permit`
+/// until the buffer is freed.
+async fn read_body<B>(body: B, permit: OwnedSemaphorePermit) -> Result<Bytes, BoxError>
+where
+    B: HttpBody<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    let size = permit.num_permits();
+    let mut body = pin!(Limited::new(body, size));
+    let mut data = Vec::with_capacity(size);
+
+    while let Some(frame) = body.frame().await {
+        if let Ok(chunk) = frame?.into_data() {
+            data.extend_from_slice(&chunk);
+        }
+    }
+
+    Ok(Bytes::from_owner(BudgetedBuffer {
+        data,
+        _permit: permit,
+    }))
+}
+
 /// Size of the chunks in which a buffered response body is passed to the HTTP server
 const BUFFERED_BODY_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Response body buffered in memory.
 ///
-/// It holds its share of the buffering budget for as long as it holds the data.
 /// The data is handed out in small copied chunks so that the HTTP server does not keep
 /// the buffer alive after it is released, and only takes what the client is ready to receive.
-/// The buffer is kept as the frames it was received in, so it is not copied as a whole.
-/// If the body is not sent within the timeout then the data and the budget are released,
-/// even if the client stopped reading, and the body fails.
+/// The buffer and its share of the buffering budget are released once everything is handed out,
+/// or when the send timeout expires, even if the client stopped reading.
+/// In the latter case the body fails the next time it is polled.
 struct BufferedBody {
-    data: Arc<Mutex<Option<(Box<dyn Buf + Send>, OwnedSemaphorePermit)>>>,
+    data: Arc<Mutex<Option<Bytes>>>,
     done: bool,
     reaper: AbortHandle,
 }
 
 impl BufferedBody {
-    fn new(
-        data: Box<dyn Buf + Send>,
-        permit: OwnedSemaphorePermit,
-        send_timeout: Duration,
-    ) -> Self {
-        let data = Arc::new(Mutex::new(Some((data, permit))));
+    fn new(data: Bytes, send_timeout: Duration) -> Self {
+        let data = Arc::new(Mutex::new(Some(data)));
 
         let data_weak = Arc::downgrade(&data);
         let reaper = tokio::spawn(async move {
@@ -180,7 +211,7 @@ impl http_body::Body for BufferedBody {
         }
 
         let mut data = this.data.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((buf, _)) = data.as_mut() else {
+        let Some(buf) = data.as_mut() else {
             this.done = true;
             return Poll::Ready(Some(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -188,13 +219,12 @@ impl http_body::Body for BufferedBody {
             ))));
         };
 
-        let n = buf.remaining().min(BUFFERED_BODY_CHUNK_SIZE);
-        let mut chunk = BytesMut::with_capacity(n);
-        chunk.put(Buf::take(&mut **buf, n));
-        let chunk = chunk.freeze();
+        let n = buf.len().min(BUFFERED_BODY_CHUNK_SIZE);
+        let chunk = Bytes::copy_from_slice(&buf[..n]);
+        buf.advance(n);
 
         // Release the buffer and the budget as soon as everything is handed out
-        if !buf.has_remaining() {
+        if buf.is_empty() {
             *data = None;
             this.done = true;
         }
@@ -215,8 +245,8 @@ impl http_body::Body for BufferedBody {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map_or_else(SizeHint::default, |(buf, _)| {
-                SizeHint::with_exact(buf.remaining() as u64)
+            .map_or_else(SizeHint::default, |buf| {
+                SizeHint::with_exact(buf.len() as u64)
             })
     }
 }
@@ -225,16 +255,20 @@ impl http_body::Body for BufferedBody {
 async fn buffer_request(
     state: &HandlerState,
     request: Request,
-    size_limit: usize,
+    permit: OwnedSemaphorePermit,
 ) -> Result<(Parts, Full<Bytes>), Error> {
     // Buffer the request body
     let (parts, body) = request.into_parts();
-    let body = match buffer_body(body, size_limit, state.request_body_timeout).await {
-        Ok(v) => v,
-        Err(e) => {
+    let body = match timeout(state.request_body_timeout, read_body(body, permit)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
             let e = anyhow!(e);
             info!("Unable to buffer the request body: {e:#}");
             return Err(e);
+        }
+        Err(_) => {
+            info!("Timed out buffering the request body");
+            return Err(anyhow!("timed out buffering the request body"));
         }
     };
     let body = Full::new(body);
@@ -271,18 +305,13 @@ async fn buffer_response(state: &HandlerState, response: Response) -> Response {
         .backend
         .map_or_else(|| "unknown".into(), |x| x.name.clone());
 
-    let body = Limited::new(body, permit.num_permits());
-    let Ok(body) = timeout(state.response_body_timeout, body.collect()).await else {
+    let Ok(body) = timeout(state.response_body_timeout, read_body(body, permit)).await else {
         info!("Timed out reading response body from backend '{backend}'");
         return ErrorCause::BackendTimeout.into_response();
     };
 
     let body = match body {
-        Ok(v) => Body::new(BufferedBody::new(
-            Box::new(v.aggregate()),
-            permit,
-            state.response_body_send_timeout,
-        )),
+        Ok(v) => Body::new(BufferedBody::new(v, state.response_body_send_timeout)),
         Err(e) => {
             info!("Unable to read response body from backend '{backend}': {e:#}");
             return ErrorCause::BackendBodyError(format!("{e:#}")).into_response();
@@ -316,7 +345,7 @@ pub async fn handler(State(state): State<Arc<HandlerState>>, mut request: Reques
     //   * We want to do retries
     //     or
     //   * We were told to buffer it explicitly
-    // - It fits into the buffering budget, which is held until the request is done
+    // - It fits into the buffering budget, which is held until the buffered body is freed
     let request_permit = request
         .body()
         .size_hint()
@@ -342,8 +371,7 @@ pub async fn handler(State(state): State<Arc<HandlerState>>, mut request: Reques
     };
 
     // Buffer the request body
-    let Ok((parts, body)) = buffer_request(&state, request, request_permit.num_permits()).await
-    else {
+    let Ok((parts, body)) = buffer_request(&state, request, request_permit).await else {
         return ErrorCause::RequestBodyBufferTimeout.into_response();
     };
 
@@ -468,7 +496,13 @@ pub fn setup_axum_router(
 
 #[cfg(test)]
 mod test {
-    use std::{net::SocketAddr, path::PathBuf};
+    use std::{
+        collections::VecDeque,
+        convert::Infallible,
+        net::SocketAddr,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use http::header::HOST;
     use ic_bn_lib::http::HyperClient;
@@ -679,19 +713,95 @@ mod test {
     #[tokio::test]
     async fn test_buffer_request_ok() {
         let state = new_state(false, 1024);
+        let budget = Arc::new(Semaphore::new(1024));
+        let permit = budget.clone().try_acquire_many_owned(7).unwrap();
         let request = Request::new(Body::from(Bytes::from_static(b"payload")));
 
-        let (_, body) = buffer_request(&state, request, 1024).await.unwrap();
-        let bytes = body.collect().await.unwrap().to_bytes();
+        let (_, body) = buffer_request(&state, request, permit).await.unwrap();
+
+        // Clones of the buffered body, e.g. held by the HTTP client, keep the budget
+        let clone = body.clone();
+        drop(body);
+        assert_eq!(budget.available_permits(), 1017);
+
+        let bytes = clone.collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"payload");
+        drop(bytes);
+        assert_eq!(budget.available_permits(), 1024);
     }
 
     #[tokio::test]
     async fn test_buffer_request_too_big() {
         let state = new_state(false, 1024);
+        let permit = Arc::new(Semaphore::new(3))
+            .try_acquire_many_owned(3)
+            .unwrap();
         let request = Request::new(Body::from(Bytes::from_static(b"payload")));
 
-        assert!(buffer_request(&state, request, 3).await.is_err());
+        assert!(buffer_request(&state, request, permit).await.is_err());
+    }
+
+    /// Body made of the given frames
+    struct FramesBody(VecDeque<Bytes>);
+
+    impl http_body::Body for FramesBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut task::Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.get_mut().0.pop_front().map(|x| Ok(Frame::data(x))))
+        }
+    }
+
+    /// Allocation that counts how many of its kind are alive
+    struct TrackedAlloc(Vec<u8>, Arc<AtomicUsize>);
+
+    impl AsRef<[u8]> for TrackedAlloc {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for TrackedAlloc {
+        fn drop(&mut self) {
+            self.1.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_body_does_not_keep_frames() {
+        // Each frame is a tiny slice of a much bigger allocation, like the buffers Hyper reads into
+        let alive = Arc::new(AtomicUsize::new(0));
+        let frames = (0..1000u32)
+            .map(|i| {
+                alive.fetch_add(1, Ordering::SeqCst);
+                let v = u8::try_from(i % 256).unwrap();
+                Bytes::from_owner(TrackedAlloc(vec![v; 8192], alive.clone())).slice(0..1)
+            })
+            .collect();
+
+        let budget = Arc::new(Semaphore::new(1000));
+        let permit = budget.clone().try_acquire_many_owned(1000).unwrap();
+        let body = read_body(FramesBody(frames), permit).await.unwrap();
+
+        // The data is copied out and none of the frames' allocations are kept
+        assert_eq!(alive.load(Ordering::SeqCst), 0);
+        assert_eq!(body.len(), 1000);
+        assert!(
+            body.iter()
+                .enumerate()
+                .all(|(i, x)| usize::from(*x) == i % 256)
+        );
+
+        // The buffer keeps its share of the budget until it's freed, including clones
+        let clone = body.clone();
+        drop(body);
+        assert_eq!(budget.available_permits(), 0);
+        drop(clone);
+        assert_eq!(budget.available_permits(), 1000);
     }
 
     #[tokio::test]
