@@ -104,11 +104,13 @@ pub struct Network {
     /// Whether to buffer request body from the client before sending it to the backend.
     /// If `retry_attempts` is >1 then this is implicitly enabled.
     /// The body is buffered only if its size is known and smaller than `--limits-request-body-size`
+    /// and it fits into `--limits-buffered-body-size-total`
     #[clap(env, long)]
     pub network_request_body_buffer: bool,
 
     /// Whether to buffer response body from the backend before sending it to the client.
     /// The body is buffered only if its size is known and smaller than `--limits-response-body-size`
+    /// and it fits into `--limits-buffered-body-size-total`
     #[clap(env, long)]
     pub network_response_body_buffer: bool,
 
@@ -230,6 +232,17 @@ pub struct Limits {
     /// Maximum time allowed to buffer the response body.
     #[clap(env, long, default_value = "60s", value_parser = parse_duration)]
     pub limits_response_body_timeout: Duration,
+
+    /// Maximum total size of request and response bodies buffered in memory at the same time.
+    /// A body that does not fit is not buffered: the request is sent once without retries
+    /// and the response is streamed to the client.
+    #[clap(env, long, default_value = "1GB", value_parser = parse_size_usize)]
+    pub limits_buffered_body_size_total: usize,
+
+    /// Maximum time a buffered response body is kept in memory while it is sent to the client.
+    /// If the client has not received it by then the response is aborted.
+    #[clap(env, long, default_value = "120s", value_parser = parse_duration)]
+    pub limits_response_body_send_timeout: Duration,
 }
 
 #[derive(Args)]
