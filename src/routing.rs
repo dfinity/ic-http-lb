@@ -1,24 +1,30 @@
 #![allow(clippy::enum_variant_names)]
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io,
+    pin::{Pin, pin},
+    sync::{Arc, Mutex, PoisonError},
+    task::{self, Poll},
+    time::Duration,
+};
 
 use anyhow::{Context, Error, anyhow};
 use axum::{
-    Router,
-    body::{Body, HttpBody as _},
+    BoxError, Router,
+    body::{Body, HttpBody},
     extract::{Request, State},
     handler::Handler,
     middleware::from_fn_with_state,
     response::{IntoResponse, Response},
 };
 use axum_extra::middleware::option_layer;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use derive_new::new;
 use http::{HeaderValue, StatusCode, request::Parts};
+use http_body::{Frame, SizeHint};
 use http_body_util::{BodyExt, Full, Limited};
 use ic_bn_lib::{
     http::{
-        body::buffer_body,
         extract_authority, extract_host,
         headers::X_FORWARDED_HOST,
         middleware::{request_meta, waf::WafLayer},
@@ -28,7 +34,11 @@ use ic_bn_lib::{
 };
 use prometheus::Registry;
 use strum::IntoStaticStr;
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::AbortHandle,
+    time::{sleep, timeout},
+};
 use tower::{ServiceBuilder, ServiceExt};
 use tracing::info;
 
@@ -96,30 +106,176 @@ pub struct HandlerState {
     response_body_buffer: bool,
     response_body_size_limit: usize,
     response_body_timeout: Duration,
+    response_body_send_timeout: Duration,
+    /// Bytes that are left for buffering bodies in memory
+    body_buffer_budget: Arc<Semaphore>,
     retry_attempts: u8,
     retry_interval: Duration,
     retry_interval_no_healthy_nodes: Duration,
+}
+
+/// Reserves `size` bytes of the body buffering budget, if there's enough left
+fn reserve_body_buffer(state: &HandlerState, size: u64) -> Option<OwnedSemaphorePermit> {
+    let size = u32::try_from(size).ok()?;
+    state
+        .body_buffer_budget
+        .clone()
+        .try_acquire_many_owned(size)
+        .ok()
+}
+
+/// Buffered body data that holds its share of the buffering budget until it is freed
+struct BudgetedBuffer {
+    data: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for BudgetedBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+/// Reads the body into a single buffer of the size reserved by `permit`, failing if it's bigger.
+/// The data is copied out of each frame as it arrives, so the memory used does not depend on
+/// how the body is split into frames. The returned `Bytes` and all its clones keep `permit`
+/// until the buffer is freed.
+async fn read_body<B>(body: B, permit: OwnedSemaphorePermit) -> Result<Bytes, BoxError>
+where
+    B: HttpBody<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    let size = permit.num_permits();
+    let mut body = pin!(Limited::new(body, size));
+    let mut data = Vec::with_capacity(size);
+
+    while let Some(frame) = body.frame().await {
+        if let Ok(chunk) = frame?.into_data() {
+            data.extend_from_slice(&chunk);
+        }
+    }
+
+    Ok(Bytes::from_owner(BudgetedBuffer {
+        data,
+        _permit: permit,
+    }))
+}
+
+/// Size of the chunks in which a buffered response body is passed to the HTTP server
+const BUFFERED_BODY_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Response body buffered in memory.
+///
+/// The data is handed out in small copied chunks so that the HTTP server does not keep
+/// the buffer alive after it is released, and only takes what the client is ready to receive.
+/// The buffer and its share of the buffering budget are released once everything is handed out,
+/// or when the send timeout expires, even if the client stopped reading.
+/// In the latter case the body fails the next time it is polled.
+struct BufferedBody {
+    data: Arc<Mutex<Option<Bytes>>>,
+    done: bool,
+    reaper: AbortHandle,
+}
+
+impl BufferedBody {
+    fn new(data: Bytes, send_timeout: Duration) -> Self {
+        let data = Arc::new(Mutex::new(Some(data)));
+
+        let data_weak = Arc::downgrade(&data);
+        let reaper = tokio::spawn(async move {
+            sleep(send_timeout).await;
+            if let Some(v) = data_weak.upgrade() {
+                v.lock().unwrap_or_else(PoisonError::into_inner).take();
+            }
+        })
+        .abort_handle();
+
+        Self {
+            data,
+            done: false,
+            reaper,
+        }
+    }
+}
+
+impl Drop for BufferedBody {
+    fn drop(&mut self) {
+        self.reaper.abort();
+    }
+}
+
+impl http_body::Body for BufferedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut task::Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+
+        let mut data = this.data.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(buf) = data.as_mut() else {
+            this.done = true;
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out sending the buffered response body",
+            ))));
+        };
+
+        let n = buf.len().min(BUFFERED_BODY_CHUNK_SIZE);
+        let chunk = Bytes::copy_from_slice(&buf[..n]);
+        buf.advance(n);
+
+        // Release the buffer and the budget as soon as everything is handed out
+        if buf.is_empty() {
+            *data = None;
+            this.done = true;
+        }
+
+        Poll::Ready((!chunk.is_empty()).then(|| Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        if self.done {
+            return SizeHint::with_exact(0);
+        }
+
+        self.data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(SizeHint::default, |buf| {
+                SizeHint::with_exact(buf.len() as u64)
+            })
+    }
 }
 
 /// Buffers the request body
 async fn buffer_request(
     state: &HandlerState,
     request: Request,
+    permit: OwnedSemaphorePermit,
 ) -> Result<(Parts, Full<Bytes>), Error> {
     // Buffer the request body
     let (parts, body) = request.into_parts();
-    let body = match buffer_body(
-        body,
-        state.request_body_size_limit,
-        state.request_body_timeout,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
+    let body = match timeout(state.request_body_timeout, read_body(body, permit)).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
             let e = anyhow!(e);
             info!("Unable to buffer the request body: {e:#}");
             return Err(e);
+        }
+        Err(_) => {
+            info!("Timed out buffering the request body");
+            return Err(anyhow!("timed out buffering the request body"));
         }
     };
     let body = Full::new(body);
@@ -134,17 +290,18 @@ async fn buffer_response(state: &HandlerState, response: Response) -> Response {
         return response;
     }
 
-    // Check if the response body size is known and it is small enough
-    let body_bufferable = response
+    // Check if the response body size is known, it is small enough
+    // and it fits into the buffering budget
+    let Some(permit) = response
         .body()
         .size_hint()
         .exact()
-        .is_some_and(|x| x <= state.response_body_size_limit as u64);
-
-    // Return the response as-is if the body isn't bufferable
-    if !body_bufferable {
+        .filter(|x| *x <= state.response_body_size_limit as u64)
+        .and_then(|x| reserve_body_buffer(state, x))
+    else {
+        // Return the response as-is if the body isn't bufferable
         return response;
-    }
+    };
 
     // Buffer the response
     let (parts, body) = response.into_parts();
@@ -155,14 +312,15 @@ async fn buffer_response(state: &HandlerState, response: Response) -> Response {
         .backend
         .map_or_else(|| "unknown".into(), |x| x.name.clone());
 
-    let body = Limited::new(body, state.response_body_size_limit);
-    let Ok(body) = timeout(state.response_body_timeout, body.collect()).await else {
+    let Ok(body) = timeout(state.response_body_timeout, read_body(body, permit)).await else {
         info!("Timed out reading response body from backend '{backend}'");
         return ErrorCause::BackendTimeout.into_response();
     };
 
     let body = match body {
-        Ok(v) => Body::from(v.to_bytes()),
+        // An empty body must report its end upfront, otherwise HTTP/2 would add `Content-Length`
+        Ok(v) if v.is_empty() => Body::empty(),
+        Ok(v) => Body::new(BufferedBody::new(v, state.response_body_send_timeout)),
         Err(e) => {
             info!("Unable to read response body from backend '{backend}': {e:#}");
             return ErrorCause::BackendBodyError(format!("{e:#}")).into_response();
@@ -191,22 +349,21 @@ pub async fn handler(State(state): State<Arc<HandlerState>>, mut request: Reques
         HeaderValue::from_maybe_shared(Bytes::from(host)).unwrap(), // Host is guaranteed to fit into HeaderValue
     );
 
-    // Check if the request body size is known and it is small enough
-    let request_body_bufferable = request
-        .body()
-        .size_hint()
-        .exact()
-        .is_some_and(|x| x <= state.request_body_size_limit as u64);
-
     // Buffer the request body only if:
-    // - It is bufferable, and:
+    // - Its size is known and it is small enough, and:
     //   * We want to do retries
     //     or
     //   * We were told to buffer it explicitly
-    let request_should_buffer =
-        request_body_bufferable && (state.retry_attempts > 1 || state.request_body_buffer);
+    // - It fits into the buffering budget, which is held until the buffered body is freed
+    let request_permit = request
+        .body()
+        .size_hint()
+        .exact()
+        .filter(|x| *x <= state.request_body_size_limit as u64)
+        .filter(|_| state.retry_attempts > 1 || state.request_body_buffer)
+        .and_then(|x| reserve_body_buffer(&state, x));
 
-    if !request_should_buffer {
+    let Some(request_permit) = request_permit else {
         let response = match backend_router.execute(request).await {
             Err(BackendRouterError::NoHealthyNodes) => {
                 info!("Unable to execute the request: No healthy backends available");
@@ -220,10 +377,10 @@ pub async fn handler(State(state): State<Arc<HandlerState>>, mut request: Reques
         };
 
         return buffer_response(&state, response).await;
-    }
+    };
 
     // Buffer the request body
-    let Ok((parts, body)) = buffer_request(&state, request).await else {
+    let Ok((parts, body)) = buffer_request(&state, request, request_permit).await else {
         return ErrorCause::RequestBodyBufferTimeout.into_response();
     };
 
@@ -262,6 +419,9 @@ pub async fn handler(State(state): State<Arc<HandlerState>>, mut request: Reques
         }
     };
 
+    // No more retries, so release our copy of the request body and its share of the budget
+    drop(body);
+
     response
         .extensions_mut()
         .insert(Retries(state.retry_attempts - retries));
@@ -286,6 +446,12 @@ pub fn setup_axum_router(
         cli.network.network_response_body_buffer,
         cli.limits.limits_response_body_size,
         cli.limits.limits_response_body_timeout,
+        cli.limits.limits_response_body_send_timeout,
+        Arc::new(Semaphore::new(
+            cli.limits
+                .limits_buffered_body_size_total
+                .min(Semaphore::MAX_PERMITS),
+        )),
         cli.retry.retry_attempts,
         cli.retry.retry_interval,
         cli.health.health_check_interval.div_f64(4.0),
@@ -342,7 +508,13 @@ pub fn setup_axum_router(
 
 #[cfg(test)]
 mod test {
-    use std::{net::SocketAddr, path::PathBuf};
+    use std::{
+        collections::VecDeque,
+        convert::Infallible,
+        net::SocketAddr,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use http::header::HOST;
     use ic_bn_lib::http::HyperClient;
@@ -396,6 +568,8 @@ mod test {
         StallBody,
         /// Sends response headers promising more data than it ever sends, then closes.
         TruncateBody,
+        /// Sends a complete response with a 5-byte body.
+        Respond,
     }
 
     /// Spawns a minimal HTTP/1.1 server that answers `/health` with 200 OK and reacts to any
@@ -439,6 +613,15 @@ mod test {
                                     .await;
                                 std::future::pending::<()>().await;
                             }
+                            FakeBackendBehavior::Respond => {
+                                if socket
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
                             FakeBackendBehavior::TruncateBody => {
                                 let _ = socket
                                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")
@@ -463,6 +646,8 @@ mod test {
             response_body_buffer,
             response_body_size_limit,
             Duration::from_secs(1),
+            Duration::from_secs(10),
+            Arc::new(Semaphore::new(1 << 30)),
             1,
             Duration::from_millis(1),
             Duration::from_millis(1),
@@ -568,20 +753,235 @@ mod test {
     #[tokio::test]
     async fn test_buffer_request_ok() {
         let state = new_state(false, 1024);
+        let budget = Arc::new(Semaphore::new(1024));
+        let permit = budget.clone().try_acquire_many_owned(7).unwrap();
         let request = Request::new(Body::from(Bytes::from_static(b"payload")));
 
-        let (_, body) = buffer_request(&state, request).await.unwrap();
-        let bytes = body.collect().await.unwrap().to_bytes();
+        let (_, body) = buffer_request(&state, request, permit).await.unwrap();
+
+        // Clones of the buffered body, e.g. held by the HTTP client, keep the budget
+        let clone = body.clone();
+        drop(body);
+        assert_eq!(budget.available_permits(), 1017);
+
+        let bytes = clone.collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"payload");
+        drop(bytes);
+        assert_eq!(budget.available_permits(), 1024);
     }
 
     #[tokio::test]
     async fn test_buffer_request_too_big() {
-        let mut state = new_state(false, 1024);
-        state.request_body_size_limit = 3;
+        let state = new_state(false, 1024);
+        let permit = Arc::new(Semaphore::new(3))
+            .try_acquire_many_owned(3)
+            .unwrap();
         let request = Request::new(Body::from(Bytes::from_static(b"payload")));
 
-        assert!(buffer_request(&state, request).await.is_err());
+        assert!(buffer_request(&state, request, permit).await.is_err());
+    }
+
+    /// Body made of the given frames
+    struct FramesBody(VecDeque<Bytes>);
+
+    impl http_body::Body for FramesBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut task::Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.get_mut().0.pop_front().map(|x| Ok(Frame::data(x))))
+        }
+    }
+
+    /// Allocation that counts how many of its kind are alive
+    struct TrackedAlloc(Vec<u8>, Arc<AtomicUsize>);
+
+    impl AsRef<[u8]> for TrackedAlloc {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for TrackedAlloc {
+        fn drop(&mut self) {
+            self.1.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_read_body_does_not_keep_frames() {
+        // Each frame is a tiny slice of a much bigger allocation, like the buffers Hyper reads into
+        let alive = Arc::new(AtomicUsize::new(0));
+        let frames = (0..1000u32)
+            .map(|i| {
+                alive.fetch_add(1, Ordering::SeqCst);
+                let v = u8::try_from(i % 256).unwrap();
+                Bytes::from_owner(TrackedAlloc(vec![v; 8192], alive.clone())).slice(0..1)
+            })
+            .collect();
+
+        let budget = Arc::new(Semaphore::new(1000));
+        let permit = budget.clone().try_acquire_many_owned(1000).unwrap();
+        let body = read_body(FramesBody(frames), permit).await.unwrap();
+
+        // The data is copied out and none of the frames' allocations are kept
+        assert_eq!(alive.load(Ordering::SeqCst), 0);
+        assert_eq!(body.len(), 1000);
+        assert!(
+            body.iter()
+                .enumerate()
+                .all(|(i, x)| usize::from(*x) == i % 256)
+        );
+
+        // The buffer keeps its share of the budget until it's freed, including clones
+        let clone = body.clone();
+        drop(body);
+        assert_eq!(budget.available_permits(), 0);
+        drop(clone);
+        assert_eq!(budget.available_permits(), 1000);
+    }
+
+    #[tokio::test]
+    async fn test_buffer_response_respects_budget() {
+        let mut state = new_state(true, 1024 * 1024);
+        state.body_buffer_budget = Arc::new(Semaphore::new(300_000));
+        let budget = state.body_buffer_budget.clone();
+        let payload = Bytes::from((0..200_000).map(|x| x as u8).collect::<Vec<_>>());
+
+        // The first body fits into the budget and is buffered
+        let r1 = buffer_response(&state, Response::new(Body::from(payload.clone()))).await;
+        assert_eq!(budget.available_permits(), 100_000);
+        assert_eq!(r1.body().size_hint().exact(), Some(200_000));
+
+        // The second one doesn't fit while the first one is held, so it's passed through
+        let r2 = buffer_response(&state, Response::new(Body::from(payload.clone()))).await;
+        assert_eq!(budget.available_permits(), 100_000);
+        let body = r2.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, payload);
+
+        // The buffered body is sent in chunks and releases the budget when done
+        let mut body = r1.into_body();
+        let mut received = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let data = frame.unwrap().into_data().unwrap();
+            assert!(data.len() <= BUFFERED_BODY_CHUNK_SIZE);
+            received.extend_from_slice(&data);
+        }
+        assert_eq!(received, payload);
+        assert_eq!(budget.available_permits(), 300_000);
+    }
+
+    #[tokio::test]
+    async fn test_buffer_response_empty_body() {
+        let mut state = new_state(true, 1024);
+        state.body_buffer_budget = Arc::new(Semaphore::new(8));
+
+        let response = buffer_response(&state, Response::new(Body::empty())).await;
+
+        // An empty body reports its end upfront and doesn't hold the budget
+        assert!(response.body().is_end_stream());
+        assert_eq!(response.body().size_hint().exact(), Some(0));
+        assert_eq!(state.body_buffer_budget.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_handler_request_budget_released_before_buffering_response() {
+        let addr = spawn_fake_backend(FakeBackendBehavior::Respond).await;
+
+        let bm = new_backend_manager();
+        bm.set_config(
+            new_config(&[backend_conf("main", &format!("http://{addr}"))], None),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // The request (7 bytes) and the response (5 bytes) each fit into the budget,
+        // but not both at the same time
+        let mut state = new_state(true, 1024);
+        state.backend_manager = bm;
+        state.request_body_buffer = true;
+        state.body_buffer_budget = Arc::new(Semaphore::new(10));
+        let state = Arc::new(state);
+
+        let request = Request::builder()
+            .uri("/")
+            .header(HOST, "example.com")
+            .body(Body::from(Bytes::from_static(b"payload")))
+            .unwrap();
+
+        let (response, ctx) = REQUEST_CONTEXT
+            .scope(std::cell::RefCell::new(Default::default()), async {
+                let r = handler(State(state.clone()), request).await;
+                (r, REQUEST_CONTEXT.with(|x| x.borrow().clone()))
+            })
+            .await;
+
+        assert!(ctx.request_body_buffered);
+        assert!(ctx.response_body_buffered);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"hello");
+        assert_eq!(state.body_buffer_budget.available_permits(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_buffer_response_send_timeout_releases_budget() {
+        let mut state = new_state(true, 1024);
+        state.body_buffer_budget = Arc::new(Semaphore::new(8));
+        state.response_body_send_timeout = Duration::from_millis(50);
+        let budget = state.body_buffer_budget.clone();
+
+        let response = buffer_response(
+            &state,
+            Response::new(Body::from(Bytes::from_static(b"hello"))),
+        )
+        .await;
+        assert_eq!(budget.available_permits(), 3);
+
+        // The client doesn't read the body, so it's released after the timeout
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(budget.available_permits(), 8);
+        assert!(response.into_body().collect().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_handler_request_not_buffered_over_budget() {
+        let addr = spawn_fake_backend(FakeBackendBehavior::Drop).await;
+
+        for (budget, buffered) in [(1024, true), (4, false)] {
+            let bm = new_backend_manager();
+            bm.set_config(
+                new_config(&[backend_conf("main", &format!("http://{addr}"))], None),
+                false,
+            )
+            .await
+            .unwrap();
+
+            let mut state = new_state(false, 1024);
+            state.backend_manager = bm;
+            state.request_body_buffer = true;
+            state.body_buffer_budget = Arc::new(Semaphore::new(budget));
+            let state = Arc::new(state);
+
+            let request = Request::builder()
+                .uri("/")
+                .header(HOST, "example.com")
+                .body(Body::from(Bytes::from_static(b"payload")))
+                .unwrap();
+
+            let ctx = REQUEST_CONTEXT
+                .scope(std::cell::RefCell::new(Default::default()), async {
+                    handler(State(state.clone()), request).await;
+                    REQUEST_CONTEXT.with(|x| x.borrow().clone())
+                })
+                .await;
+
+            assert_eq!(ctx.request_body_buffered, buffered);
+            assert_eq!(state.body_buffer_budget.available_permits(), budget);
+        }
     }
 
     #[tokio::test]
