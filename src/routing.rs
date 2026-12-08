@@ -311,6 +311,8 @@ async fn buffer_response(state: &HandlerState, response: Response) -> Response {
     };
 
     let body = match body {
+        // An empty body must report its end upfront, otherwise HTTP/2 would add `Content-Length`
+        Ok(v) if v.is_empty() => Body::empty(),
         Ok(v) => Body::new(BufferedBody::new(v, state.response_body_send_timeout)),
         Err(e) => {
             info!("Unable to read response body from backend '{backend}': {e:#}");
@@ -409,6 +411,9 @@ pub async fn handler(State(state): State<Arc<HandlerState>>, mut request: Reques
             return error_response;
         }
     };
+
+    // No more retries, so release our copy of the request body and its share of the budget
+    drop(body);
 
     response
         .extensions_mut()
@@ -556,6 +561,8 @@ mod test {
         StallBody,
         /// Sends response headers promising more data than it ever sends, then closes.
         TruncateBody,
+        /// Sends a complete response with a 5-byte body.
+        Respond,
     }
 
     /// Spawns a minimal HTTP/1.1 server that answers `/health` with 200 OK and reacts to any
@@ -598,6 +605,15 @@ mod test {
                                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi")
                                     .await;
                                 std::future::pending::<()>().await;
+                            }
+                            FakeBackendBehavior::Respond => {
+                                if socket
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                             FakeBackendBehavior::TruncateBody => {
                                 let _ = socket
@@ -832,6 +848,59 @@ mod test {
         }
         assert_eq!(received, payload);
         assert_eq!(budget.available_permits(), 300_000);
+    }
+
+    #[tokio::test]
+    async fn test_buffer_response_empty_body() {
+        let mut state = new_state(true, 1024);
+        state.body_buffer_budget = Arc::new(Semaphore::new(8));
+
+        let response = buffer_response(&state, Response::new(Body::empty())).await;
+
+        // An empty body reports its end upfront and doesn't hold the budget
+        assert!(response.body().is_end_stream());
+        assert_eq!(response.body().size_hint().exact(), Some(0));
+        assert_eq!(state.body_buffer_budget.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_handler_request_budget_released_before_buffering_response() {
+        let addr = spawn_fake_backend(FakeBackendBehavior::Respond).await;
+
+        let bm = new_backend_manager();
+        bm.set_config(
+            new_config(&[backend_conf("main", &format!("http://{addr}"))], None),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // The request (7 bytes) and the response (5 bytes) each fit into the budget,
+        // but not both at the same time
+        let mut state = new_state(true, 1024);
+        state.backend_manager = bm;
+        state.request_body_buffer = true;
+        state.body_buffer_budget = Arc::new(Semaphore::new(10));
+        let state = Arc::new(state);
+
+        let request = Request::builder()
+            .uri("/")
+            .header(HOST, "example.com")
+            .body(Body::from(Bytes::from_static(b"payload")))
+            .unwrap();
+
+        let (response, ctx) = REQUEST_CONTEXT
+            .scope(std::cell::RefCell::new(Default::default()), async {
+                let r = handler(State(state.clone()), request).await;
+                (r, REQUEST_CONTEXT.with(|x| x.borrow().clone()))
+            })
+            .await;
+
+        assert!(ctx.request_body_buffered);
+        assert!(ctx.response_body_buffered);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"hello");
+        assert_eq!(state.body_buffer_budget.available_permits(), 10);
     }
 
     #[tokio::test]
