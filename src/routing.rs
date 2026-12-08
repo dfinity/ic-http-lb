@@ -70,7 +70,14 @@ impl IntoResponse for ErrorCause {
             Self::RequestBodyBufferTimeout => StatusCode::REQUEST_TIMEOUT,
         };
 
-        let mut response = (status, self.to_string()).into_response();
+        // Do not expose the internal error details to the client, they're only for logs & metrics
+        let body = match self {
+            Self::BackendRequestError(_) => "Backend request error".into(),
+            Self::BackendBodyError(_) => "Backend body error".into(),
+            _ => self.to_string(),
+        };
+
+        let mut response = (status, body).into_response();
         response.extensions_mut().insert(self);
         response
     }
@@ -464,29 +471,45 @@ mod test {
 
     #[tokio::test]
     async fn test_error_cause_into_response() {
-        let cases: Vec<(ErrorCause, StatusCode)> = vec![
+        let cases: Vec<(ErrorCause, StatusCode, &str)> = vec![
             (
                 ErrorCause::BackendRequestError("connection refused".into()),
                 StatusCode::BAD_GATEWAY,
+                "Backend request error",
             ),
             (
                 ErrorCause::BackendBodyError("unexpected eof".into()),
                 StatusCode::BAD_GATEWAY,
+                "Backend body error",
             ),
-            (ErrorCause::BackendTimeout, StatusCode::GATEWAY_TIMEOUT),
-            (ErrorCause::NoAuthority, StatusCode::BAD_REQUEST),
-            (ErrorCause::ServiceNotReady, StatusCode::SERVICE_UNAVAILABLE),
+            (
+                ErrorCause::BackendTimeout,
+                StatusCode::GATEWAY_TIMEOUT,
+                "Backend timeout",
+            ),
+            (
+                ErrorCause::NoAuthority,
+                StatusCode::BAD_REQUEST,
+                "No authority",
+            ),
+            (
+                ErrorCause::ServiceNotReady,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Service not ready",
+            ),
             (
                 ErrorCause::NoHealthyBackends,
                 StatusCode::SERVICE_UNAVAILABLE,
+                "No healthy backends available",
             ),
             (
                 ErrorCause::RequestBodyBufferTimeout,
                 StatusCode::REQUEST_TIMEOUT,
+                "Timed out buffering the request body",
             ),
         ];
 
-        for (err, expected_status) in cases {
+        for (err, expected_status, expected_body) in cases {
             let expected_name: &'static str = (&err).into();
             let expected_text = err.to_string();
 
@@ -504,8 +527,9 @@ mod test {
             assert_eq!(actual_name, expected_name);
             assert_eq!(actual_text, expected_text);
 
+            // The detailed error must stay in the extension only, never in the client-visible body
             let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(body, Bytes::from(expected_text));
+            assert_eq!(body, Bytes::from(expected_body));
         }
     }
 
@@ -646,6 +670,8 @@ mod test {
             response.extensions().get::<ErrorCause>(),
             Some(ErrorCause::BackendRequestError(_))
         ));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"Backend request error");
     }
 
     #[tokio::test]
@@ -707,6 +733,8 @@ mod test {
             response.extensions().get::<ErrorCause>(),
             Some(ErrorCause::BackendBodyError(_))
         ));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"Backend body error");
     }
 
     #[tokio::test]
