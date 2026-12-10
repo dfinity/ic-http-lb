@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use anyhow::{Context, Error};
 use axum::{Router, body::Body};
@@ -38,6 +41,22 @@ pub const AUTHOR_NAME: &str = "Boundary Node Team <boundary-nodes@dfinity.org>";
 pub static ENV: OnceLock<String> = OnceLock::new();
 pub static HOSTNAME: OnceLock<String> = OnceLock::new();
 
+/// Options for the Hyper clients that send the requests to the backends and the health checks.
+///
+/// Since ic-bn-lib 0.12 their total timeout (`--http-client-timeout`) also covers the response
+/// body, so it would cut off any proxied response that takes longer than that to reach the client,
+/// e.g. a big download to a slow client or a long-lived event stream. So it's not applied to them,
+/// and a stalled response body is cut off by the per-read timeout (`--http-client-timeout-read`).
+/// The wait for the response headers isn't limited either, as before 0.12: it includes sending
+/// a streamed request body, and a request that timed out could be retried even though the backend
+/// might have processed it. The health checks have their own timeout.
+fn backend_client_options(opts: ClientOptions) -> ClientOptions {
+    ClientOptions {
+        timeout: Duration::MAX,
+        ..opts
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn main(
     cli: &Cli,
@@ -76,6 +95,7 @@ pub async fn main(
             .context("unable to setup HTTP client")?,
     );
 
+    let http_client_opts = backend_client_options(http_client_opts);
     let http_client: Arc<dyn ClientHttp<Body>> = if cli.network.network_http_client_count > 1 {
         Arc::new(HyperClientLeastLoaded::new(
             http_client_opts,
@@ -241,4 +261,111 @@ pub async fn main(
 
     warn!("Shutdown complete");
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use std::net::SocketAddr;
+
+    use axum::body::to_bytes;
+    use http::Request;
+    use ic_bn_lib::http::Error as HttpError;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+
+    use super::*;
+
+    /// Spawns an HTTP/1.1 backend that sends the headers of a 10-byte response right away,
+    /// and then one byte of the body every `interval`
+    async fn spawn_trickling_backend(interval: Duration) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let mut chunk = [0u8; 512];
+                        match socket.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+
+                    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+                    if socket.write_all(head).await.is_err() {
+                        return;
+                    }
+
+                    for _ in 0..10 {
+                        sleep(interval).await;
+                        if socket.write_all(b"x").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        addr
+    }
+
+    /// Fetches the response body from the backend with a client created with the given options
+    async fn fetch(opts: ClientOptions, addr: SocketAddr) -> Result<bytes::Bytes, HttpError> {
+        let client = HyperClient::<Body>::new(opts, Resolver::default());
+        let req = Request::get(format!("http://{addr}/"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = client.execute(req).await?;
+
+        let body = timeout(
+            Duration::from_secs(5),
+            to_bytes(resp.into_body(), usize::MAX),
+        )
+        .await
+        .expect("reading the body must not hang");
+
+        // Unwrap the nested `axum::Error`s down to the client's error
+        body.map_err(|e| {
+            let mut e = e.into_inner();
+            while e.is::<axum::Error>() {
+                e = e.downcast::<axum::Error>().unwrap().into_inner();
+            }
+            *e.downcast::<HttpError>().unwrap()
+        })
+    }
+
+    #[tokio::test]
+    async fn test_backend_client_options_timeouts() {
+        // The body takes ~500ms to arrive, each byte well within the read timeout
+        let addr = spawn_trickling_backend(Duration::from_millis(50)).await;
+        let opts = ClientOptions {
+            timeout: Duration::from_millis(200),
+            timeout_read: Duration::from_secs(5),
+            ..Default::default()
+        };
+
+        // The total timeout of the Hyper client would cut it off
+        let err = fetch(opts.clone(), addr).await.unwrap_err();
+        assert!(matches!(err, HttpError::BodyTimedOut), "{err:?}");
+
+        // But it's not applied to the requests to the backends
+        let body = fetch(backend_client_options(opts), addr).await.unwrap();
+        assert_eq!(&body[..], b"xxxxxxxxxx");
+
+        // While a body that stalls for longer than the read timeout is still cut off
+        let addr = spawn_trickling_backend(Duration::from_secs(10)).await;
+        let opts = ClientOptions {
+            timeout: Duration::from_secs(60),
+            timeout_read: Duration::from_millis(200),
+            ..Default::default()
+        };
+
+        let err = fetch(backend_client_options(opts), addr).await.unwrap_err();
+        assert!(matches!(err, HttpError::BodyTimedOut), "{err:?}");
+    }
 }

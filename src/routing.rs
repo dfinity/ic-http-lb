@@ -516,14 +516,15 @@ mod test {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
+    use clap::Parser;
     use http::header::HOST;
     use ic_bn_lib::http::HyperClient;
     use serde_json::json;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
     };
-    use tokio_util::io::ReaderStream;
+    use tokio_util::{io::ReaderStream, sync::CancellationToken};
     use url::Url;
 
     use crate::backend::{BackendConf, Config};
@@ -1135,6 +1136,225 @@ mod test {
         ));
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"Backend body error");
+    }
+
+    /// Writes an HTTP/2 frame
+    async fn h2_write_frame(
+        stream: &mut TcpStream,
+        typ: u8,
+        flags: u8,
+        id: u32,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        let mut buf = u32::try_from(payload.len()).unwrap().to_be_bytes()[1..].to_vec();
+        buf.extend_from_slice(&[typ, flags]);
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(payload);
+        stream.write_all(&buf).await
+    }
+
+    /// Reads an HTTP/2 frame: type, flags, stream ID & payload
+    async fn h2_read_frame(stream: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
+        let mut head = [0u8; 9];
+        stream.read_exact(&mut head).await.unwrap();
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) & 0x7FFF_FFFF;
+        let mut payload = vec![0; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        (head[3], head[4], id, payload)
+    }
+
+    /// Encodes the header block of an HTTP/2 GET request with the given `:path`, as literal header
+    /// fields without indexing, with new names (RFC 7541 6.2.2) and without Huffman coding
+    fn h2_get_headers(path: &str) -> Vec<u8> {
+        fn push_string(block: &mut Vec<u8>, v: &str) {
+            // 7-bit length prefix
+            block.push(u8::try_from(v.len()).ok().filter(|x| *x < 127).unwrap());
+            block.extend_from_slice(v.as_bytes());
+        }
+
+        let mut block = vec![];
+        for (name, value) in [
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "foo.bar"),
+            (":path", path),
+        ] {
+            block.push(0);
+            push_string(&mut block, name);
+            push_string(&mut block, value);
+        }
+
+        block
+    }
+
+    /// Serves the router on a random port
+    async fn serve(router: Router) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ic_bn_lib::http::Server::new(
+            ic_bn_lib::network::Addr::Tcp(addr),
+            router,
+            ic_bn_lib::http::server::ServerOptions::default(),
+            ic_bn_lib::http::server::metrics::Metrics::new(&Registry::new()),
+            None,
+        );
+
+        tokio::spawn(async move {
+            server
+                .serve_with_listener(listener.into(), CancellationToken::new())
+                .await
+                .unwrap();
+        });
+
+        addr
+    }
+
+    /// Serves the load balancer with a backend.
+    /// Returns its address & the counters of the requests that reach its router and the backend
+    /// (other than the health checks).
+    async fn serve_load_balancer() -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let backend_hits = Arc::new(AtomicUsize::new(0));
+        let hits = backend_hits.clone();
+        let backend_addr = serve(
+            Router::new()
+                .route("/health", axum::routing::get(|| async { "OK" }))
+                .fallback(move || {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    async { "backend" }
+                }),
+        )
+        .await;
+
+        let bm = new_backend_manager();
+        bm.set_config(
+            new_config(
+                &[backend_conf("main", &format!("http://{backend_addr}"))],
+                None,
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // A layer around the router counts the requests that reach it
+        let cli = Cli::parse_from(["", "--config-path", "foo"]);
+        let router_hits = Arc::new(AtomicUsize::new(0));
+        let hits = router_hits.clone();
+        let router = setup_axum_router(&cli, None, bm, None, &Registry::new(), None)
+            .unwrap()
+            .layer(axum::middleware::from_fn(
+                move |request: Request, next: axum::middleware::Next| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    next.run(request)
+                },
+            ));
+
+        (serve(router).await, router_hits, backend_hits)
+    }
+
+    /// HTTP/2 requests whose `:path` isn't an absolute path are rejected by the HTTP server
+    /// before they reach the router (and so the WAF & the other middleware), and are never
+    /// forwarded to a backend, which would get them as an absolute-form or another request target.
+    /// A client can send any `:path`, but `http` & `hyper` don't build such requests,
+    /// so the frames are written by hand.
+    #[tokio::test]
+    async fn test_h2_invalid_request_targets_never_reach_backend() {
+        // Frame types & flags (RFC 9113 section 6)
+        const HEADERS: u8 = 0x1;
+        const RST_STREAM: u8 = 0x3;
+        const SETTINGS: u8 = 0x4;
+        const PING: u8 = 0x6;
+        const ACK: u8 = 0x1;
+        const END_STREAM_AND_HEADERS: u8 = 0x5;
+        // `:status` 200 & 400, indexed fields 8 & 12 of the HPACK static table (RFC 7541 appendix A)
+        const STATUS_200: u8 = 0x88;
+        const STATUS_400: u8 = 0x8C;
+
+        #[derive(Debug, PartialEq)]
+        enum Outcome {
+            Served,
+            BadRequest,
+            Reset,
+        }
+
+        let (addr, router_hits, backend_hits) = serve_load_balancer().await;
+
+        // `:path`s and their possible outcomes
+        let cases: &[(&str, &[Outcome])] = &[
+            ("/admin", &[Outcome::Served]),
+            // `http` doesn't parse these as a path (since 1.4.1), so `h2` resets the stream.
+            // Otherwise the server rejects them.
+            (
+                "http://other.host/admin",
+                &[Outcome::Reset, Outcome::BadRequest],
+            ),
+            ("@other.host/admin", &[Outcome::Reset, Outcome::BadRequest]),
+            ("admin", &[Outcome::Reset, Outcome::BadRequest]),
+            // `http` reports the path of these as `/` or `*`
+            ("?admin", &[Outcome::BadRequest]),
+            ("*", &[Outcome::BadRequest]),
+        ];
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        timeout(Duration::from_secs(10), async {
+            client
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                .await
+                .unwrap();
+            h2_write_frame(&mut client, SETTINGS, 0, 0, &[])
+                .await
+                .unwrap();
+
+            for (i, (path, expected)) in cases.iter().enumerate() {
+                let id = u32::try_from(2 * i + 1).unwrap();
+                let router_before = router_hits.load(Ordering::SeqCst);
+                let backend_before = backend_hits.load(Ordering::SeqCst);
+                let block = h2_get_headers(path);
+                h2_write_frame(&mut client, HEADERS, END_STREAM_AND_HEADERS, id, &block)
+                    .await
+                    .unwrap();
+
+                // Wait for the response or the reset of the stream
+                let outcome = loop {
+                    let (typ, flags, stream, payload) = h2_read_frame(&mut client).await;
+                    match typ {
+                        SETTINGS | PING if flags & ACK == 0 => {
+                            let payload = if typ == PING { &payload[..] } else { &[] };
+                            h2_write_frame(&mut client, typ, ACK, 0, payload)
+                                .await
+                                .unwrap();
+                        }
+                        HEADERS if stream == id && payload[0] == STATUS_200 => {
+                            break Outcome::Served;
+                        }
+                        HEADERS if stream == id && payload[0] == STATUS_400 => {
+                            break Outcome::BadRequest;
+                        }
+                        HEADERS if stream == id => panic!("{path}: unexpected status"),
+                        RST_STREAM if stream == id => break Outcome::Reset,
+                        _ => {}
+                    }
+                };
+
+                assert!(expected.contains(&outcome), "{path}: {outcome:?}");
+                let reached = usize::from(outcome == Outcome::Served);
+                assert_eq!(
+                    router_hits.load(Ordering::SeqCst) - router_before,
+                    reached,
+                    "{path}"
+                );
+                assert_eq!(
+                    backend_hits.load(Ordering::SeqCst) - backend_before,
+                    reached,
+                    "{path}"
+                );
+            }
+        })
+        .await
+        .expect("HTTP/2 requests timed out");
+
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
