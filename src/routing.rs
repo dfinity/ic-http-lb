@@ -372,15 +372,15 @@ async fn read_body(
     })))
 }
 
-/// Size of the chunks in which a buffered response body is passed to the HTTP server
+/// Size of the chunks in which a buffered body is passed to the HTTP server or client
 const BUFFERED_BODY_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Response body buffered in memory.
+/// Body buffered in memory: a response body, or the part of a body read before the budget ran out.
 ///
-/// The data is handed out in small copied chunks so that the HTTP server does not keep
-/// the buffer alive after it is released, and only takes what the client is ready to receive.
+/// The data is handed out in small copied chunks so that the HTTP server or client does not keep
+/// the buffer alive after it is released, and only takes what the peer is ready to receive.
 /// The buffer and its share of the buffering budget are released once everything is handed out,
-/// or when the send timeout expires, even if the client stopped reading.
+/// or when the send timeout expires, even if the peer stopped reading.
 /// In the latter case the body fails the next time it is polled.
 struct BufferedBody {
     data: Arc<Mutex<Option<Bytes>>>,
@@ -433,7 +433,7 @@ impl http_body::Body for BufferedBody {
             this.done = true;
             return Poll::Ready(Some(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "timed out sending the buffered response body",
+                "timed out sending the buffered body",
             ))));
         };
 
