@@ -189,6 +189,18 @@ impl BudgetPermit {
 
         true
     }
+
+    /// Whether there's any budget left to grow into
+    fn can_grow(&self) -> bool {
+        let clients = self
+            .budget
+            .clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        clients.get(&self.client).copied().unwrap_or(0) < self.budget.per_client
+            && self.budget.total.available_permits() > 0
+    }
 }
 
 impl Drop for BudgetPermit {
@@ -239,9 +251,11 @@ impl AsRef<[u8]> for BudgetedBuffer {
     }
 }
 
-/// Body whose start was read into memory before the buffering budget ran out
+/// Body whose start was read into memory before the buffering budget ran out.
+/// The part that was read is sent like a buffered body, then the rest is streamed.
 struct PartialBody {
-    head: std::array::IntoIter<Bytes, 2>,
+    head: Option<BufferedBody>,
+    chunk: Option<Bytes>,
     rest: Body,
 }
 
@@ -254,7 +268,22 @@ impl http_body::Body for PartialBody {
         cx: &mut task::Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if let Some(v) = this.head.find(|x| !x.is_empty()) {
+
+        if let Some(head) = &mut this.head {
+            match Pin::new(head).poll_frame(cx) {
+                Poll::Ready(None) => this.head = None,
+                Poll::Ready(Some(Err(e))) => {
+                    // The send timeout expired, so the body ends here
+                    this.head = None;
+                    this.chunk = None;
+                    this.rest = Body::empty();
+                    return Poll::Ready(Some(Err(axum::Error::new(e))));
+                }
+                v => return v.map_err(axum::Error::new),
+            }
+        }
+
+        if let Some(v) = this.chunk.take() {
             return Poll::Ready(Some(Ok(Frame::data(v))));
         }
 
@@ -262,22 +291,21 @@ impl http_body::Body for PartialBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.head.as_slice().iter().all(Bytes::is_empty) && self.rest.is_end_stream()
+        self.head.is_none() && self.chunk.is_none() && self.rest.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
         let head = self
             .head
-            .as_slice()
-            .iter()
-            .map(|x| x.len() as u64)
-            .sum::<u64>();
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), http_body::Body::size_hint);
+        let chunk = self.chunk.as_ref().map_or(0, |x| x.len() as u64);
         let rest = self.rest.size_hint();
 
         let mut hint = SizeHint::new();
-        hint.set_lower(rest.lower() + head);
-        if let Some(v) = rest.upper() {
-            hint.set_upper(v + head);
+        hint.set_lower(head.lower() + chunk + rest.lower());
+        if let Some((a, b)) = head.upper().zip(rest.upper()) {
+            hint.set_upper(a + chunk + b);
         }
         hint
     }
@@ -289,12 +317,19 @@ impl http_body::Body for PartialBody {
 /// The data is copied out of each frame as it arrives, so the memory used does not depend on
 /// how the body is split into frames. The returned `Bytes` and all its clones keep the budget
 /// until the buffer is freed.
-/// If the budget runs out, the body is returned with the data read so far put back in front.
+/// If the budget runs out, the body is returned with the data read so far put back in front,
+/// which is freed with its budget if it's not sent within `send_timeout`.
+/// If there's no budget left at all, the body is returned without waiting for any of it.
 async fn read_body(
     mut body: Body,
     size: usize,
     mut permit: BudgetPermit,
+    send_timeout: Duration,
 ) -> Result<Result<Bytes, Body>, BoxError> {
+    if size > 0 && !permit.can_grow() {
+        return Ok(Err(body));
+    }
+
     let mut data = Vec::new();
 
     while let Some(frame) = body.frame().await {
@@ -311,13 +346,17 @@ async fn read_body(
         if len > permit.size() {
             let new_size = len.max(permit.size() * 2).min(size);
             if !permit.grow(new_size - permit.size()) {
-                let head = Bytes::from_owner(BudgetedBuffer {
-                    data,
-                    _permit: permit,
+                let head = (!data.is_empty()).then(|| {
+                    let data = Bytes::from_owner(BudgetedBuffer {
+                        data,
+                        _permit: permit,
+                    });
+                    BufferedBody::new(data, send_timeout)
                 });
 
                 return Ok(Err(Body::new(PartialBody {
-                    head: [head, chunk].into_iter(),
+                    head,
+                    chunk: Some(chunk),
                     rest: body,
                 })));
             }
@@ -440,7 +479,8 @@ async fn buffer_request(
 ) -> Result<Result<(Parts, Full<Bytes>), Request>, Error> {
     // Buffer the request body
     let (parts, body) = request.into_parts();
-    let body = match timeout(state.request_body_timeout, read_body(body, size, permit)).await {
+    let read = read_body(body, size, permit, state.request_body_timeout);
+    let body = match timeout(state.request_body_timeout, read).await {
         Ok(Ok(Ok(v))) => v,
         Ok(Ok(Err(body))) => return Ok(Err(Request::from_parts(parts, body))),
         Ok(Err(e)) => {
@@ -486,7 +526,12 @@ async fn buffer_response(state: &HandlerState, response: Response, client: IpAdd
         .backend
         .map_or_else(|| "unknown".into(), |x| x.name.clone());
 
-    let read = read_body(body, size, state.body_buffer_budget.permit(client));
+    let read = read_body(
+        body,
+        size,
+        state.body_buffer_budget.permit(client),
+        state.response_body_send_timeout,
+    );
     let Ok(body) = timeout(state.response_body_timeout, read).await else {
         info!("Timed out reading response body from backend '{backend}'");
         return ErrorCause::BackendTimeout.into_response();
@@ -1015,7 +1060,12 @@ mod test {
             .collect();
 
         let budget = Arc::new(BodyBudget::new(1000, 1000));
-        let read = read_body(Body::new(FramesBody(frames)), 1000, budget.permit(CLIENT));
+        let read = read_body(
+            Body::new(FramesBody(frames)),
+            1000,
+            budget.permit(CLIENT),
+            Duration::from_secs(10),
+        );
         let Ok(Ok(body)) = read.await else {
             panic!("the body should be buffered");
         };
@@ -1037,18 +1087,28 @@ mod test {
         assert_eq!(budget.total.available_permits(), 1000);
     }
 
-    #[tokio::test]
-    async fn test_read_body_over_budget_streams_the_rest() {
-        let budget = Arc::new(BodyBudget::new(8, 8));
+    /// Body of 15 bytes in 3 frames that doesn't fit into a budget of 8 bytes
+    async fn read_body_over_budget(budget: &Arc<BodyBudget>, send_timeout: Duration) -> Body {
         let frames = [&b"hello"[..], b"world", b"again"]
             .map(Bytes::from_static)
             .into();
 
-        let Ok(Err(body)) =
-            read_body(Body::new(FramesBody(frames)), 15, budget.permit(CLIENT)).await
-        else {
+        let read = read_body(
+            Body::new(FramesBody(frames)),
+            15,
+            budget.permit(CLIENT),
+            send_timeout,
+        );
+        let Ok(Err(body)) = read.await else {
             panic!("the body should not fit into the budget");
         };
+        body
+    }
+
+    #[tokio::test]
+    async fn test_read_body_over_budget_streams_the_rest() {
+        let budget = Arc::new(BodyBudget::new(8, 8));
+        let body = read_body_over_budget(&budget, Duration::from_secs(10)).await;
 
         // The part that was read keeps its share of the budget until it's sent
         assert_eq!(budget.total.available_permits(), 3);
@@ -1058,6 +1118,50 @@ mod test {
         assert_eq!(&data[..], b"helloworldagain");
         drop(data);
         assert_eq!(budget.total.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_read_body_over_budget_send_timeout_releases_budget() {
+        let budget = Arc::new(BodyBudget::new(8, 8));
+        let body = read_body_over_budget(&budget, Duration::from_millis(50)).await;
+        assert_eq!(budget.total.available_permits(), 3);
+
+        // The part that was read is freed with its budget if it's not sent in time
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(budget.total.available_permits(), 8);
+        assert!(body.collect().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_read_body_no_budget_does_not_wait() {
+        // Without any budget left in total or for the client, the body is returned as-is
+        // without waiting for its data
+        for (total, per_client) in [(0, 10), (10, 0)] {
+            let budget = Arc::new(BodyBudget::new(total, per_client));
+            let read = read_body(
+                Body::new(StalledBody(None, 5)),
+                5,
+                budget.permit(CLIENT),
+                Duration::from_secs(10),
+            );
+            let Ok(Ok(Err(body))) = timeout(Duration::from_secs(1), read).await else {
+                panic!("the body should be returned at once");
+            };
+            assert_eq!(body.size_hint().exact(), Some(5));
+        }
+
+        // Empty bodies don't need any budget, so they're still buffered
+        let budget = Arc::new(BodyBudget::new(0, 0));
+        let read = read_body(
+            Body::empty(),
+            0,
+            budget.permit(CLIENT),
+            Duration::from_secs(10),
+        );
+        let Ok(Ok(body)) = read.await else {
+            panic!("the body should be buffered");
+        };
+        assert!(body.is_empty());
     }
 
     #[test]
