@@ -234,10 +234,16 @@ pub struct Limits {
     pub limits_response_body_timeout: Duration,
 
     /// Maximum total size of request and response bodies buffered in memory at the same time.
-    /// A body that does not fit is not buffered: the request is sent once without retries
-    /// and the response is streamed to the client.
+    /// A body takes its share as its data arrives. If it does not fit, it is not buffered:
+    /// the request is sent once without retries and the response is streamed to the client.
     #[clap(env, long, default_value = "1GB", value_parser = parse_size_usize)]
     pub limits_buffered_body_size_total: usize,
+
+    /// Maximum part of `--limits-buffered-body-size-total` that the bodies of a single client
+    /// (IP address, or /64 subnet for IPv6) can hold at the same time.
+    /// A body that does not fit is handled as if the total was used up.
+    #[clap(env, long, default_value = "100MB", value_parser = parse_size_usize)]
+    pub limits_buffered_body_size_per_client: usize,
 
     /// Maximum time a buffered response body is kept in memory while it is sent to the client.
     /// If the client has not received it by then the body is freed and the rest of it is not sent.
