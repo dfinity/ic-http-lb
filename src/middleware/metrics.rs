@@ -121,8 +121,7 @@ pub async fn middleware(
     let request_id = request
         .extensions_mut()
         .remove::<RequestId>()
-        .map(|x| x.to_string())
-        .unwrap_or_default();
+        .map_or_default(|x| x.to_string());
     let request_size = request.body().size_hint().exact().map_or(-1, |x| x as i64);
     let remote_addr = request.extensions().get::<RemoteAddr>().copied();
     let timestamp = time::OffsetDateTime::now_utc();
@@ -259,8 +258,7 @@ pub async fn middleware(
     let retries = response
         .extensions_mut()
         .remove::<Retries>()
-        .map(|x| x.0)
-        .unwrap_or_default();
+        .map_or_default(|x| x.0);
     let status = response.status();
     let error_cause = response.extensions_mut().remove::<ErrorCause>();
 
