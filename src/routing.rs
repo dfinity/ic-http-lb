@@ -446,6 +446,7 @@ impl http_body::Body for BufferedBody {
             *data = None;
             this.done = true;
         }
+        drop(data);
 
         Poll::Ready((!chunk.is_empty()).then(|| Ok(Frame::data(chunk))))
     }
@@ -1309,7 +1310,7 @@ mod test {
         let mut state = new_state(true, 1024 * 1024);
         state.body_buffer_budget = Arc::new(BodyBudget::new(300_000, 300_000));
         let budget = state.body_buffer_budget.clone();
-        let payload = Bytes::from((0..200_000).map(|x| x as u8).collect::<Vec<_>>());
+        let payload = Bytes::from((0..=u8::MAX).cycle().take(200_000).collect::<Vec<_>>());
 
         // The first body fits into the budget and is buffered
         let r1 = buffer_response(&state, Response::new(Body::from(payload.clone())), CLIENT).await;
@@ -1374,7 +1375,7 @@ mod test {
             .unwrap();
 
         let (response, ctx) = REQUEST_CONTEXT
-            .scope(std::cell::RefCell::new(Default::default()), async {
+            .scope(std::cell::RefCell::new(RequestContext::default()), async {
                 let r = handler(State(state.clone()), request).await;
                 (r, REQUEST_CONTEXT.with(|x| x.borrow().clone()))
             })
@@ -1434,7 +1435,7 @@ mod test {
                 .unwrap();
 
             let ctx = REQUEST_CONTEXT
-                .scope(std::cell::RefCell::new(Default::default()), async {
+                .scope(std::cell::RefCell::new(RequestContext::default()), async {
                     handler(State(state.clone()), request).await;
                     REQUEST_CONTEXT.with(|x| x.borrow().clone())
                 })
